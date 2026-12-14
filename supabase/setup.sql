@@ -26,6 +26,13 @@ create index if not exists photos_event_created on public.photos (event_id, crea
 alter table public.events enable row level security;
 alter table public.photos enable row level security;
 
+-- Droits de base : seuls les comptes connectés (organisateurs) touchent les tables,
+-- et les règles ci-dessous filtrent ligne par ligne. Les invités (anon) n'ont rien.
+grant usage on schema public to anon, authenticated;
+grant select, insert, update, delete on public.events to authenticated;
+grant select, delete on public.photos to authenticated;
+revoke all on public.events, public.photos from anon;
+
 -- 2. Règles d'accès : l'organisateur -------------------------------------
 -- Il ne voit, crée, modifie et supprime que SES soirées et leurs photos.
 
@@ -117,21 +124,21 @@ create policy photos_upload on storage.objects
     and public.event_folder_exists((storage.foldername(name))[1])
   );
 
--- Suppression : seulement l'organisateur de la soirée.
+-- Lecture et suppression des fichiers : seulement l'organisateur de la soirée.
+-- (fonction helper : évite la confusion entre events.name et storage.objects.name)
+create or replace function public.owns_event_folder(p_folder text)
+returns boolean
+language sql stable security definer set search_path = public as $$
+  select exists (select 1 from events e where e.id::text = p_folder and e.owner_id = auth.uid());
+$$;
+grant execute on function public.owns_event_folder(text) to authenticated;
+
 drop policy if exists photos_owner_read on storage.objects;
 create policy photos_owner_read on storage.objects
   for select to authenticated
-  using (
-    bucket_id = 'photos'
-    and exists (select 1 from public.events e
-                where e.id::text = (storage.foldername(name))[1] and e.owner_id = auth.uid())
-  );
+  using (bucket_id = 'photos' and public.owns_event_folder((storage.foldername(name))[1]));
 
 drop policy if exists photos_owner_delete on storage.objects;
 create policy photos_owner_delete on storage.objects
   for delete to authenticated
-  using (
-    bucket_id = 'photos'
-    and exists (select 1 from public.events e
-                where e.id::text = (storage.foldername(name))[1] and e.owner_id = auth.uid())
-  );
+  using (bucket_id = 'photos' and public.owns_event_folder((storage.foldername(name))[1]));

@@ -513,12 +513,14 @@
     };
 
     let photos = [];
+    let lastSig = null;
     const grid = $('#grid');
     async function refresh() {
       const { data, error } = await sb.from('photos').select('id,path,author,created_at').eq('event_id', ev.id).order('created_at', { ascending: false });
       if (error || !data) return;
       const sig = data.map(p => p.id).join();
-      if (sig === photos.map(p => p.id).join()) return;
+      if (sig === lastSig) return;
+      lastSig = sig;
       photos = data;
       $('#count').textContent = String(photos.length);
       grid.innerHTML = photos.length ? '' : '<div class="empty" style="grid-column:1/-1">Les photos de tes invités apparaîtront ici, en direct.</div>';
