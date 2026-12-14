@@ -99,6 +99,38 @@
   .wall-qr canvas, .wall-qr img { width: 150px; height: 150px; display: block; margin-bottom: 6px; }
   .wall-new { position: fixed; top: 24px; left: 50%; transform: translateX(-50%); background: var(--accent); color: #fff; padding: 10px 20px; border-radius: 999px; font-weight: 700; }
   .wall-empty { position: fixed; inset: 0; display: grid; place-items: center; text-align: center; padding: 20px; }
+  .wall-stage img.pop { animation: pop 1.1s cubic-bezier(.2,.8,.2,1); }
+  @keyframes pop { from { transform: scale(.82) rotate(-2deg); filter: brightness(1.6); } }
+
+  /* Hors ligne, interrupteurs */
+  .net { background: #fff3cd; color: #6b4e00; border: 1px solid #f0d27a; border-radius: 12px; padding: 10px 14px; font-size: 14px; margin-bottom: 12px; text-align: center; }
+  .switch { display: flex; gap: 14px; align-items: flex-start; cursor: pointer; text-align: left; }
+  .switch input { width: 22px; height: 22px; margin-top: 2px; accent-color: var(--accent); flex: none; }
+
+  /* Affiche à imprimer */
+  body.print-page { background: #e9e2d8; }
+  .print-bar { display: flex; gap: 14px; align-items: center; justify-content: center; padding: 16px; flex-wrap: wrap; }
+  .sheet { width: 210mm; max-width: 100%; margin: 0 auto 24px; background: #fff; display: flex; flex-direction: column; }
+  .poster { height: 148mm; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; color: #1b1410; padding: 10mm; border-bottom: 1px dashed #ccc; }
+  .poster:last-child { border-bottom: none; }
+  .poster-brand { display: flex; align-items: center; gap: 8px; font-family: Fraunces, Georgia, serif; font-weight: 800; font-size: 18px; color: #e8572a; }
+  .poster-brand svg { width: 26px; height: 26px; }
+  .poster-title { font-family: Fraunces, Georgia, serif; font-weight: 800; font-size: 34px; line-height: 1.05; margin-top: 8px; }
+  .poster-date { color: #7a6a5c; font-size: 14px; margin-top: 4px; }
+  .poster-qr { margin: 14px 0 10px; }
+  .poster-qr img, .poster-qr canvas { width: 46mm; height: 46mm; display: block; }
+  .poster-steps { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px 18px; padding: 0; margin: 0; list-style: none; counter-reset: s; font-weight: 600; font-size: 15px; }
+  .poster-steps li { counter-increment: s; }
+  .poster-steps li::before { content: counter(s) ". "; color: #e8572a; }
+  .poster-foot { margin-top: 8px; color: #7a6a5c; font-size: 13px; }
+  @media print {
+    @page { size: A4; margin: 0; }
+    body.print-page { background: #fff; }
+    .no-print { display: none !important; }
+    .sheet { margin: 0; width: 210mm; }
+    .poster { border-bottom: 1px dashed #bbb; }
+  }
+
   .wall-fs { position: fixed; top: 16px; right: 16px; background: rgba(255,255,255,.12); color: #fff; border: none; border-radius: 10px; padding: 8px 12px; cursor: pointer; font: 500 14px Inter, sans-serif; }
 </style>
 </head>
@@ -155,6 +187,23 @@
   const publicUrl = (path) => sb.storage.from(BUCKET).getPublicUrl(path).data.publicUrl;
   const thumbPath = (path) => { const i = path.indexOf('/'); return path.slice(0, i) + '/t' + path.slice(i); };
 
+  // ---------- hors connexion : l'app reste en cache sur le téléphone ----------
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+
+  // ---------- temps réel : un signal « nouvelle photo » entre téléphones et mur ----------
+  function liveChannel(slug, handlers) {
+    try {
+      const ch = sb.channel('pellicule-' + slug, { config: { broadcast: { self: false } } });
+      for (const [event, fn] of Object.entries(handlers)) ch.on('broadcast', { event }, () => fn());
+      ch.subscribe();
+      return ch;
+    } catch { return null; }
+  }
+  const ping = (ch, event) => { try { ch && ch.send({ type: 'broadcast', event, payload: {} }); } catch {} };
+  const isClosedError = (e) => /row-level security|fermée|Unauthorized/i.test(String((e && (e.message || e.error)) || ''));
+
   // ---------- images : on réduit avant d'envoyer (4G) ----------
   async function resize(file, max, quality) {
     const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
@@ -208,6 +257,7 @@
 
   // ---------- routage ----------
   if (params.get('e')) return guestView(params.get('e'));
+  if (params.get('print')) return printView(params.get('print'));
   if (params.get('wall')) return wallView(params.get('wall'));
   if (params.get('admin')) return adminView(params.get('admin'));
   return homeView();
@@ -216,35 +266,48 @@
   // INVITÉ : scanner, photographier, voir.
   // =====================================================================
   async function guestView(slug) {
+    const evKey = 'pellicule:event:' + slug, listKey = 'pellicule:photos:' + slug;
+    const readJSON = (k) => { try { return JSON.parse(lsGet(k) || 'null'); } catch { return null; } };
     app.innerHTML = `<div class="wrap"><p class="muted">Ouverture de la soirée…</p></div>`;
-    const { data, error } = await sb.rpc('get_event', { p_slug: slug });
-    const ev = data && data[0];
-    if (error || !ev) {
+
+    // La soirée : depuis le réseau, ou depuis la dernière visite si on est hors ligne.
+    let ev = null, reached = false;
+    try {
+      const { data, error } = await sb.rpc('get_event', { p_slug: slug });
+      if (error) throw error;
+      reached = true;
+      ev = data && data[0];
+      if (ev) lsSet(evKey, JSON.stringify(ev));
+    } catch { ev = readJSON(evKey); }
+    if (!ev) {
       app.innerHTML = `<div class="wrap"><div class="top"><span class="brand">${LOGO} Pellicule</span></div>
-        <div class="empty">Cette soirée est introuvable. Vérifie le QR code.</div></div>`;
+        <div class="empty">${reached ? 'Cette soirée est introuvable. Vérifie le QR code.' : 'Pas de réseau pour ouvrir la soirée. Réessaie dès que ça capte.'}</div></div>`;
       return;
     }
     document.title = ev.name + ' · Pellicule';
     const author = lsGet('pellicule:author') || '';
     app.innerHTML = `
       <div class="wrap">
+        <div class="net hidden" id="net">Hors ligne : tes photos sont gardées sur ton téléphone et partiront dès que le réseau revient.</div>
         <div class="guest-hero">
           <div class="brand" style="justify-content:center">${LOGO} Pellicule</div>
           <h1 style="margin-top:14px">${esc(ev.name)}</h1>
           <div class="muted">${esc(fmtDate(ev.event_date))}</div>
         </div>
-        <div class="guest-actions stack">
+        <div class="guest-actions stack" id="actions">
           <label class="btn primary big block" for="cam">📷 Prendre une photo</label>
           <input id="cam" type="file" accept="image/*" capture="environment">
           <label class="btn block" for="pick">Choisir dans mes photos</label>
           <input id="pick" type="file" accept="image/*" multiple>
           <div id="pendingInfo" class="small muted hidden" style="text-align:center"></div>
         </div>
-        <div class="row" style="align-items:center;justify-content:space-between;margin:10px 0 12px">
+        <div class="empty hidden" id="closedMsg" style="margin-bottom:14px">Les envois sont fermés. Merci pour tes photos !</div>
+        <div class="row" id="galleryHead" style="align-items:center;justify-content:space-between;margin:10px 0 12px">
           <span class="badge" id="count">…</span>
           <button class="btn link small" id="nameBtn">${author ? 'Signé ' + esc(author) : 'Signer mes photos (facultatif)'}</button>
         </div>
         <div id="grid" class="grid"></div>
+        <div class="empty hidden" id="privateMsg">La galerie est réservée à l’organisateur.</div>
       </div>`;
 
     const grid = $('#grid');
@@ -258,10 +321,26 @@
       $('#nameBtn').textContent = currentAuthor ? 'Signé ' + currentAuthor : 'Signer mes photos (facultatif)';
     };
 
+    function applyState() {
+      const open = ev.uploads_open !== false, visible = ev.gallery_public !== false;
+      $('#actions').classList.toggle('hidden', !open);
+      $('#closedMsg').classList.toggle('hidden', open);
+      grid.classList.toggle('hidden', !visible);
+      $('#count').classList.toggle('hidden', !visible);
+      $('#privateMsg').classList.toggle('hidden', visible);
+    }
+    async function reloadState() {
+      try {
+        const { data } = await sb.rpc('get_event', { p_slug: slug });
+        if (data && data[0]) { ev = data[0]; lsSet(evKey, JSON.stringify(ev)); applyState(); refresh(); }
+      } catch {}
+    }
+    function showNet() { $('#net').classList.toggle('hidden', navigator.onLine); }
+
     function tile(p, pending) {
-      const el = h(`<div class="tile${pending ? ' pending' : ''}"><img loading="lazy" alt=""></div>`);
+      const el = h(`<div class="tile${pending ? ' pending' : ''}"><img loading="lazy" alt="" crossorigin="anonymous"></div>`);
       const img = el.querySelector('img');
-      if (pending) img.src = pending;
+      if (pending) { img.removeAttribute('crossorigin'); img.src = pending; }
       else {
         img.src = publicUrl(thumbPath(p.path));
         img.onerror = () => { img.onerror = null; img.src = publicUrl(p.path); };
@@ -283,8 +362,13 @@
       else grid.querySelector('.empty')?.remove();
     }
     async function refresh() {
-      const { data } = await sb.rpc('list_photos', { p_slug: slug });
-      if (data) render(data);
+      if (ev.gallery_public === false) return;
+      try {
+        const { data, error } = await sb.rpc('list_photos', { p_slug: slug });
+        if (error || !data) return;
+        lsSet(listKey, JSON.stringify(data.slice(0, 60)));
+        render(data);
+      } catch {}
     }
 
     async function showPending() {
@@ -297,39 +381,61 @@
     async function send(files) {
       for (const file of files) {
         const id = crypto.randomUUID();
-        const preview = URL.createObjectURL(file);
-        const ph = tile(null, preview); ph.dataset.path = `${ev.id}/${id}`;
+        const ph = tile(null, URL.createObjectURL(file)); ph.dataset.path = `${ev.id}/${id}`;
         grid.querySelector('.empty')?.remove();
         grid.prepend(ph);
-        toast('Envoi…', 0);
         const prep = await prepare(file);
         ph.dataset.path = `${ev.id}/${id}.${prep.ext}`;
         const item = { id, slug, eventId: ev.id, author: currentAuthor, ...prep };
+        if (!navigator.onLine) {
+          await queue.add(item);
+          toast('Pas de réseau : la photo partira toute seule.', 3500);
+          showPending();
+          continue;
+        }
+        toast('Envoi…', 0);
         try {
           await uploadOne(item);
           toast('Photo envoyée ✓');
+          ping(channel, 'photo');
           refresh();
         } catch (e) {
+          if (isClosedError(e)) { ph.remove(); toast('Les envois sont fermés pour cette soirée.', 3500); reloadState(); continue; }
           await queue.add(item);
           toast('Pas de réseau : la photo partira toute seule.', 3500);
           showPending();
         }
       }
     }
+    let flushing = false;
     async function flush() {
-      if (!navigator.onLine) return;
-      const items = (await queue.all()).filter(i => i.slug === slug);
-      for (const it of items) {
-        try { await uploadOne(it); await queue.del(it.id); toast('Photo en attente envoyée ✓'); } catch { break; }
-      }
+      if (!navigator.onLine || flushing) return;
+      flushing = true;
+      try {
+        const items = (await queue.all()).filter(i => i.slug === slug);
+        for (const it of items) {
+          try { await uploadOne(it); await queue.del(it.id); ping(channel, 'photo'); toast('Photo en attente envoyée ✓'); }
+          catch (e) {
+            if (isClosedError(e)) { await queue.del(it.id); toast('Soirée fermée : une photo en attente n’a pas pu partir.', 3500); continue; }
+            break;
+          }
+        }
+      } finally { flushing = false; }
       showPending(); refresh();
     }
 
+    const channel = liveChannel(slug, { photo: refresh, state: reloadState });
     $('#cam').onchange = (e) => { const f = [...e.target.files]; e.target.value = ''; send(f); };
     $('#pick').onchange = (e) => { const f = [...e.target.files]; e.target.value = ''; send(f); };
-    window.addEventListener('online', flush);
+    window.addEventListener('online', () => { showNet(); reloadState(); flush(); });
+    window.addEventListener('offline', showNet);
+
+    applyState(); showNet();
+    const cached = readJSON(listKey);
+    if (cached && ev.gallery_public !== false) render(cached);
     await refresh(); showPending(); flush();
     setInterval(refresh, POLL_MS);
+    setInterval(reloadState, 30000);
     setInterval(flush, 15000);
   }
 
@@ -359,34 +465,45 @@
     let idx = 0, front = $('#a'), back = $('#b'), first = true;
 
     async function refresh() {
-      const { data } = await sb.rpc('list_photos', { p_slug: slug });
-      if (!data) return;
+      let data = null;
+      try { ({ data } = await sb.rpc('list_photos', { p_slug: slug })); } catch {}
+      if (!data) return 0;
       const added = data.filter(p => !known.has(p.path));
       added.forEach(p => known.add(p.path));
       if (!first && added.length) {
-        fresh.push(...added.reverse());
+        fresh.push(...added.reverse().map(p => ({ ...p, _fresh: true })));
         const nb = $('#newBadge'); nb.textContent = `+${added.length} nouvelle${added.length > 1 ? 's' : ''} photo${added.length > 1 ? 's' : ''}`;
         nb.classList.remove('hidden'); setTimeout(() => nb.classList.add('hidden'), 4000);
       }
+      const wasFirst = first;
       photos = data; first = false;
       $('#empty').classList.toggle('hidden', photos.length > 0);
+      return wasFirst ? 0 : added.length;
     }
     function next() {
       if (!photos.length) return;
       const p = fresh.length ? fresh.shift() : photos[idx++ % photos.length];
       const url = publicUrl(p.path);
+      const isFresh = p._fresh;
       const img = new Image();
+      img.crossOrigin = 'anonymous';
       img.onload = () => {
+        back.crossOrigin = 'anonymous';
         back.src = url; back.classList.add('on'); front.classList.remove('on');
+        back.classList.remove('pop'); if (isFresh) { void back.offsetWidth; back.classList.add('pop'); }
         [front, back] = [back, front];
         $('#bg').style.backgroundImage = `url("${url}")`;
         $('#who').textContent = p.author ? `📷 ${p.author}` : '';
       };
       img.src = url;
     }
-    await refresh(); next();
-    setInterval(refresh, POLL_MS);
-    setInterval(next, 6000);
+    // Une nouvelle photo passe tout de suite à l'écran, sans attendre la suivante.
+    let timer;
+    const schedule = () => { clearInterval(timer); timer = setInterval(next, 6000); };
+    async function check() { if (await refresh()) { next(); schedule(); } }
+    liveChannel(slug, { photo: check, state: check });
+    await refresh(); next(); schedule();
+    setInterval(check, POLL_MS);
   }
 
   // =====================================================================
@@ -478,7 +595,7 @@
     const session = await requireSession();
     if (!session) return authView(() => adminView(slug));
     shell(`<p class="muted">Chargement…</p>`);
-    const { data: ev } = await sb.from('events').select('id,slug,name,event_date').eq('slug', slug).maybeSingle();
+    const { data: ev } = await sb.from('events').select('*').eq('slug', slug).maybeSingle();
     if (!ev) { shell(`<div class="empty">Cette soirée n’existe pas ou n’est pas la tienne.</div>`); whoBar(session); return; }
     document.title = ev.name + ' · Pellicule';
     shell(`
@@ -492,8 +609,13 @@
         <div class="row">
           <button class="btn" id="copy">Copier le lien</button>
           <button class="btn" id="dlqr">Télécharger le QR</button>
+          <a class="btn" id="poster" target="_blank" rel="noopener">Affiche à imprimer</a>
           <a class="btn primary" id="wall" target="_blank" rel="noopener">Allumer le mur</a>
         </div>
+      </div>
+      <div class="card stack" id="controls" style="margin-top:14px">
+        <label class="switch"><input type="checkbox" id="optUploads"><span><strong>Envois ouverts</strong><br><span class="small muted">Les invités peuvent ajouter des photos.</span></span></label>
+        <label class="switch"><input type="checkbox" id="optGallery"><span><strong>Galerie visible par les invités</strong><br><span class="small muted">Sinon, toi seul vois les photos. Le mur est masqué aussi.</span></span></label>
       </div>
       <div class="row" style="align-items:center;justify-content:space-between">
         <h2>Les photos <span class="badge" id="count">…</span></h2>
@@ -504,7 +626,27 @@
     const gurl = guestUrl(slug);
     $('#link').textContent = gurl;
     $('#wall').href = wallUrl(slug);
+    $('#poster').href = `${baseUrl()}?print=${encodeURIComponent(slug)}`;
     makeQR($('#qr'), gurl, 400);
+
+    // Ouvrir / fermer la soirée
+    const channel = liveChannel(slug, { photo: () => refresh() });
+    if (!('uploads_open' in ev)) {
+      $('#controls').innerHTML = '<span class="small muted">Lance le correctif SQL 3 dans Supabase pour pouvoir ouvrir / fermer la soirée.</span>';
+    } else {
+      const bind = (id, col, onMsg, offMsg) => {
+        const box = $(id); box.checked = ev[col] !== false;
+        box.onchange = async () => {
+          const val = box.checked; box.disabled = true;
+          const { error } = await sb.from('events').update({ [col]: val }).eq('id', ev.id);
+          box.disabled = false;
+          if (error) { box.checked = !val; toast('Erreur : ' + error.message); return; }
+          ev[col] = val; ping(channel, 'state'); toast(val ? onMsg : offMsg);
+        };
+      };
+      bind('#optUploads', 'uploads_open', 'Envois ouverts', 'Envois fermés');
+      bind('#optGallery', 'gallery_public', 'Galerie visible par les invités', 'Galerie masquée aux invités');
+    }
     $('#copy').onclick = async () => { try { await navigator.clipboard.writeText(gurl); toast('Lien copié'); } catch { prompt('Copie ce lien :', gurl); } };
     $('#dlqr').onclick = () => {
       const src = $('#qr canvas')?.toDataURL('image/png') || $('#qr img')?.src;
@@ -560,6 +702,35 @@
     };
     await refresh();
     setInterval(refresh, POLL_MS);
+  }
+
+  // =====================================================================
+  // AFFICHE : le chevalet de table à imprimer.
+  // =====================================================================
+  async function printView(slug) {
+    let ev = null;
+    try { const { data } = await sb.rpc('get_event', { p_slug: slug }); ev = data && data[0]; } catch {}
+    if (!ev) { app.innerHTML = '<div class="wrap"><div class="empty">Soirée introuvable.</div></div>'; return; }
+    document.title = 'Affiche · ' + ev.name;
+    document.body.classList.add('print-page');
+    app.innerHTML = `
+      <div class="print-bar no-print">
+        <button class="btn primary" id="doPrint">Imprimer</button>
+        <span class="small muted">Astuce : 2 affiches par page A4, à plier en chevalet.</span>
+      </div>
+      <div class="sheet">
+        ${[0, 1].map(() => `
+        <div class="poster">
+          <div class="poster-brand">${LOGO} Pellicule</div>
+          <div class="poster-title">${esc(ev.name)}</div>
+          <div class="poster-date">${esc(fmtDate(ev.event_date))}</div>
+          <div class="poster-qr"></div>
+          <ol class="poster-steps"><li>Scannez</li><li>Photographiez</li><li>Voyez les photos de tous</li></ol>
+          <div class="poster-foot">Aucune application, aucun compte.</div>
+        </div>`).join('')}
+      </div>`;
+    document.querySelectorAll('.poster-qr').forEach(el => makeQR(el, guestUrl(slug), 360));
+    $('#doPrint').onclick = () => window.print();
   }
 })();
 </script>
