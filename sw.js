@@ -1,6 +1,6 @@
 // Pellicule : service worker. L'app s'ouvre même sans réseau ;
 // les photos prises hors ligne attendent dans IndexedDB (voir index.html).
-const CACHE = 'pellicule-v2';
+const CACHE = 'pellicule-v3';
 const IMG_CACHE = 'pellicule-img';
 const SHELL = [
   './', './index.html', './config.js',
